@@ -310,6 +310,32 @@ button:hover{background:#3a3a3a}
 
 _VIEWER_JS = """
 (function(){
+// zoom-sens:begin  ズーム感度（回転量に比例）。テストがこの範囲を Node で実行する
+var ZOOM_SENS_KEY = 'dxfViewerZoomSensitivity', ZOOM_SENS_MIN = 0.1, ZOOM_SENS_MAX = 3, ZOOM_SENS_DEFAULT = 1;
+var zoomSensMem = ZOOM_SENS_DEFAULT;
+function clampZoomSens(v) {
+  v = Number(v);
+  if (!isFinite(v)) return ZOOM_SENS_DEFAULT;
+  return Math.round(Math.min(ZOOM_SENS_MAX, Math.max(ZOOM_SENS_MIN, v)) * 10) / 10;
+}
+function getZoomSens() {
+  try { var s = localStorage.getItem(ZOOM_SENS_KEY); if (s !== null) return clampZoomSens(s); } catch (err) {}
+  return zoomSensMem;
+}
+function setZoomSens(v) {
+  zoomSensMem = clampZoomSens(v);
+  try { localStorage.setItem(ZOOM_SENS_KEY, String(zoomSensMem)); } catch (err) {}
+  return zoomSensMem;
+}
+// 戻り値は viewBox の幅に掛ける倍率（>1 で縮小表示、<1 で拡大表示）
+function zoomFactor(e, sens) {
+  var d = e.deltaY;
+  if (e.deltaMode === 1) d *= 40; else if (e.deltaMode === 2) d *= 800;  // 行・ページ単位をピクセルに換算
+  var rate = e.ctrlKey ? 0.01 : 0.002;  // ピンチ（ctrlKey 付き）は1回の回転量が小さいので係数を大きくする
+  var x = Math.max(-0.5, Math.min(0.5, d * rate * sens));  // 1回で跳びすぎないよう上限
+  return Math.exp(x);
+}
+// zoom-sens:end
   var initialHtml='<!doctype html>'+document.documentElement.outerHTML;
   var svg=document.getElementById('cv');
   var vb0=svg.getAttribute('viewBox').split(' ').map(Number);
@@ -322,7 +348,7 @@ _VIEWER_JS = """
     return {x:vb[0]+(e.clientX-r.left-offx)*s,y:vb[1]+(e.clientY-r.top-offy)*s,s:s};}
   svg.addEventListener('wheel',function(e){
     e.preventDefault();
-    var p=pt(e),k=e.deltaY<0?0.8:1.25;
+    var p=pt(e),k=zoomFactor(e,getZoomSens());
     var nw=vb[2]*k,nh=vb[3]*k;
     if(nw>vb0[2]*20||nw<vb0[2]/2000)return;
     vb=[p.x-(p.x-vb[0])*k,p.y-(p.y-vb[1])*k,nw,nh];apply();
@@ -338,6 +364,12 @@ _VIEWER_JS = """
   svg.addEventListener('pointerup',end);svg.addEventListener('pointercancel',end);
   svg.addEventListener('dblclick',reset);
   document.getElementById('fit').addEventListener('click',reset);
+  var zs=document.querySelector('[data-zoom-sens]'),zv=document.querySelector('[data-zoom-sens-val]');
+  if(zs){
+    var zsShow=function(v){zs.value=v;if(zv)zv.textContent='\u00d7'+Number(v).toFixed(1);};
+    zsShow(getZoomSens());
+    zs.addEventListener('input',function(){zsShow(setZoomSens(zs.value));});
+  }
 
   var wrap=document.getElementById('wrap'),fsBtn=document.getElementById('fs'),fsNote=document.getElementById('fsnote');
   function fsLabel(){fsBtn.textContent=document.fullscreenElement?'全画面を終了':'全画面';}
@@ -424,7 +456,11 @@ def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: 
 <div id="side"{side_style}>
 {panel_top}
 <h4>操作</h4><button id="fit">全体表示</button><button id="fs">全画面</button><button id="pop">別ウィンドウ</button><div id="fsnote" style="color:#e8a"></div>
-<div style="color:#888;margin-top:6px;line-height:1.5">ホイール: 拡大縮小<br>ドラッグ: 移動<br>ダブルクリック: 全体表示</div>
+<div class="zoom-sens" style="margin-top:6px"><label style="display:flex;align-items:center;gap:6px;margin:0;cursor:default">
+<span>ズーム感度</span><input type="range" data-zoom-sens min="0.1" max="3" step="0.1" value="1" style="flex:1;min-width:60px">
+<span data-zoom-sens-val>×1.0</span></label>
+<div style="color:#888;font-size:11px">タッチパッドで速すぎるときは左へ</div></div>
+<div style="color:#888;margin-top:6px;line-height:1.5">ホイール・ピンチ: 拡大縮小<br>ドラッグ: 移動<br>ダブルクリック: 全体表示</div>
 <div style="color:#e8a;margin-top:8px">{html.escape(font_note)}</div>
 </div>
 <div id="stage"><svg id="cv" xmlns="{SVG_NS}" viewBox="0 0 {w} {h}" preserveAspectRatio="xMidYMid meet">
