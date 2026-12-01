@@ -17,10 +17,16 @@
   （レイヤー上書きなし＝DXF 上で非表示の画層は描かない）。左パネルを操作だけにした viewer は
   `build_viewer_html(layer_panel=False)`
 - `config.diff_config` が無いプロジェクトでは `render_drawing_svg()` と `layer_panel=False` の viewer だけを使える
+- 文字の Search（任意。既定 OFF）: `render_*_svg(collect_texts=True)` が、描画される TEXT・MTEXT・ATTRIB を
+  描画と同じ経路（`Frontend` のサブクラス）で集め、SVG 座標の矩形つきで `PreviewResult.texts` に入れる。
+  `build_viewer_html(search_panel=True)` が左パネルに検索欄を出し、索引を JSON で埋め込んで、ブラウザの JS が
+  照合と枠（黄色）の描画をする（再描画しない。拡大位置を保つ）。`search_panel=False` の HTML は Search の有無で変わらない
 """
 
 import html
 import io
+import json
+import unicodedata
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -28,11 +34,13 @@ from typing import List, Optional, Tuple
 
 import ezdxf
 from ezdxf import colors as ezdxf_colors
+from ezdxf import path as ezdxf_path
 from ezdxf import recover
 from ezdxf.addons.drawing import Frontend, RenderContext, config as drawing_config, layout, svg
 from ezdxf.fonts import font_manager as ezdxf_font_manager
 from ezdxf.fonts import fonts as ezdxf_fonts
-from ezdxf.math import BoundingBox2d
+from ezdxf.entities.attrib import BaseAttrib
+from ezdxf.math import BoundingBox2d, Vec3
 
 try:
     from config import diff_config
@@ -95,6 +103,9 @@ class PreviewResult:
     view_box: Tuple[int, int] = (0, 0)
     cjk_font: Optional[str] = None
     empty: bool = False
+    # collect_texts=True のときだけ入る検索用の索引: {"t": 表示文字列, "n": 照合用に正規化した文字列,
+    # "l": レイヤー名, "b": [x, y, w, h]（SVG 座標）}
+    texts: List[dict] = field(default_factory=list)
 
 
 def _register_bundled_font() -> None:
@@ -149,8 +160,86 @@ def _apply_cjk_font(doc, font_name: str) -> None:
             style.dxf.bigfont = ""
 
 
-def _draw_layer(doc, layer_name: str) -> svg.SVGBackend:
-    """指定レイヤーだけを表示状態にして SVGBackend に描画する。"""
+def normalize_search_text(text: str) -> str:
+    """検索の照合用に文字列を正規化する（全角・半角を区別しない NFKC、連続する空白を1つにして前後を除く）。
+    ブラウザ側 JS の `normalizeText()` と同じ規則にする。"""
+    return " ".join(unicodedata.normalize("NFKC", text or "").split())
+
+
+class _TextCollectingFrontend(Frontend):
+    """描画と同じ経路で、描かれる文字（TEXT・MTEXT・ATTRIB）とその範囲を集める Frontend。
+
+    ブロック内の文字は展開後の実体（WCS）が渡され、非表示（off/frozen・invisible）の文字は渡されない。
+    範囲は、その文字を描くときに backend へ渡された輪郭（`draw_filled_paths`）から求める。図形の外接矩形
+    （`ezdxf.bbox`）は描画と別の文字幅の見積りで、MTEXT では実際の文字より狭くなったため使わない。
+    輪郭が1つも描かれなかった文字（高さが小さすぎるなど）は、画面に出ないので集めない。
+    埋め込み MTEXT を持つ ATTRIB は `draw_text_entity` から `draw_mtext_entity` が呼ばれるため、二重に集めない。
+    """
+
+    def __init__(self, ctx, out, config, *, collected: list):
+        super().__init__(ctx, out, config=config)
+        self._collected = collected  # [(文字列, (x0, y0, x1, y1))]（WCS）
+        self._current: Optional[list] = None  # 描画中の文字: [文字列, x0, y0, x1, y1]
+        backend = out
+        original = backend.draw_filled_paths
+
+        def tracked(paths, properties):
+            paths = list(paths)
+            current = self._current
+            if current is not None and paths:
+                box = ezdxf_path.bbox(paths, fast=True)
+                if box.has_data:
+                    current[1] = min(current[1], box.extmin.x)
+                    current[2] = min(current[2], box.extmin.y)
+                    current[3] = max(current[3], box.extmax.x)
+                    current[4] = max(current[4], box.extmax.y)
+            original(paths, properties)
+
+        backend.draw_filled_paths = tracked
+
+    @staticmethod
+    def _text_of(entity) -> str:
+        try:
+            if isinstance(entity, BaseAttrib) and entity.has_embedded_mtext_entity:
+                return entity.virtual_mtext_entity().plain_text()
+            return entity.plain_text()
+        except Exception:
+            return ""
+
+    def _draw_tracked(self, entity, draw) -> None:
+        if self._current is not None:  # 外側の文字（埋め込み MTEXT の ATTRIB）の描画中。二重に集めない
+            draw()
+            return
+        text = self._text_of(entity)
+        self._current = [text, float("inf"), float("inf"), float("-inf"), float("-inf")]
+        try:
+            draw()
+        finally:
+            current, self._current = self._current, None
+        if current[0].strip() and current[1] <= current[3]:
+            self._collected.append((current[0], tuple(current[1:])))
+
+    def draw_text_entity(self, entity, properties) -> None:
+        self._draw_tracked(entity, lambda: super(_TextCollectingFrontend, self).draw_text_entity(entity, properties))
+
+    def draw_mtext_entity(self, entity, properties) -> None:
+        self._draw_tracked(entity, lambda: super(_TextCollectingFrontend, self).draw_mtext_entity(entity, properties))
+
+
+def _text_index(collected: list, layer_name: str, matrix) -> List[dict]:
+    """集めた文字を、SVG 座標の矩形つきの索引にする（`matrix` は backend.transformation_matrix）。"""
+    index: List[dict] = []
+    for text, (x0, y0, x1, y1) in collected:
+        p1, p2 = matrix.transform(Vec3(x0, y0, 0)), matrix.transform(Vec3(x1, y1, 0))
+        sx0, sx1 = sorted((p1.x, p2.x))
+        sy0, sy1 = sorted((p1.y, p2.y))
+        index.append({"t": text, "n": normalize_search_text(text), "l": layer_name,
+                      "b": [round(sx0), round(sy0), max(1, round(sx1 - sx0)), max(1, round(sy1 - sy0))]})
+    return index
+
+
+def _draw_layer(doc, layer_name: str, collected: Optional[list] = None) -> svg.SVGBackend:
+    """指定レイヤーだけを表示状態にして SVGBackend に描画する。collected を渡すと描かれる文字も集める。"""
     ctx = RenderContext(doc)
 
     def _override(layer_properties):
@@ -160,7 +249,10 @@ def _draw_layer(doc, layer_name: str) -> svg.SVGBackend:
     ctx.set_layer_properties_override(_override)
     backend = svg.SVGBackend()
     cfg = drawing_config.Configuration(background_policy=drawing_config.BackgroundPolicy.BLACK)
-    Frontend(ctx, backend, config=cfg).draw_layout(doc.modelspace())
+    if collected is None:
+        Frontend(ctx, backend, config=cfg).draw_layout(doc.modelspace())
+    else:
+        _TextCollectingFrontend(ctx, backend, cfg, collected=collected).draw_layout(doc.modelspace())
     return backend
 
 
@@ -184,10 +276,11 @@ def _prefix_classes(root: ET.Element, prefix: str) -> Tuple[List[ET.Element], Li
     return styles, groups
 
 
-def render_layers_svg(dxf_bytes: bytes) -> PreviewResult:
+def render_layers_svg(dxf_bytes: bytes, collect_texts: bool = False) -> PreviewResult:
     """差分DXFのバイト列からカテゴリ別レイヤーの SVG を生成する。
 
     元の dxf_bytes は変更しない（フォント差し替えは読み込んだ doc に対してのみ行う）。
+    collect_texts=True のとき、描かれる文字を `PreviewResult.texts`（検索用の索引）に入れる。
     """
     if not PREVIEW_LAYERS:
         raise RuntimeError("差分DXFのレイヤー色（config.diff_config）がありません")
@@ -212,12 +305,15 @@ def render_layers_svg(dxf_bytes: bytes) -> PreviewResult:
 
     # パス1: 全レイヤーを描画して共通の描画範囲（和集合）を求める
     backends = {}
+    collected_by_layer = {}
     render_box = BoundingBox2d()
     for name, _label, _aci in PREVIEW_LAYERS:
         if counts[name] == 0:
             continue
-        backend = _draw_layer(doc, name)
+        collected = [] if collect_texts else None
+        backend = _draw_layer(doc, name, collected)
         backends[name] = backend
+        collected_by_layer[name] = collected
         bbox = backend.player().bbox()
         if bbox.has_data:
             render_box = render_box.union(bbox)
@@ -245,16 +341,19 @@ def render_layers_svg(dxf_bytes: bytes) -> PreviewResult:
         parts.extend(ET.tostring(g, encoding="unicode") for g in groups)
         parts.append("</g>")
         result.layers.append(LayerSvg(name, label, _aci_to_hex(aci), counts[name], "".join(parts)))
+        if collect_texts:
+            result.texts.extend(_text_index(collected_by_layer[name], name, backend.transformation_matrix))
 
     result.view_box = view_box
     return result
 
 
-def render_drawing_svg(dxf_bytes: bytes) -> PreviewResult:
+def render_drawing_svg(dxf_bytes: bytes, collect_texts: bool = False) -> PreviewResult:
     """任意の DXF を、元の色のまま1枚の SVG にする（「他図面の表示」用）。
 
     差分DXFと違いレイヤーの上書きはしないので、DXF 上で非表示（off/frozen）の画層は描かれない。
     結果は `layers` に1件（name="DRAWING"）だけ持つ。元の dxf_bytes は変更しない。
+    collect_texts=True のとき、描かれる文字を `PreviewResult.texts`（レイヤー名は "DRAWING"）に入れる。
     """
     doc = _read_doc(dxf_bytes)
     cjk_font = find_cjk_font()
@@ -269,7 +368,11 @@ def render_drawing_svg(dxf_bytes: bytes) -> PreviewResult:
 
     backend = svg.SVGBackend()
     cfg = drawing_config.Configuration(background_policy=drawing_config.BackgroundPolicy.BLACK)
-    Frontend(RenderContext(doc), backend, config=cfg).draw_layout(msp)
+    collected: Optional[list] = [] if collect_texts else None
+    if collected is None:
+        Frontend(RenderContext(doc), backend, config=cfg).draw_layout(msp)
+    else:
+        _TextCollectingFrontend(RenderContext(doc), backend, cfg, collected=collected).draw_layout(msp)
     bbox = backend.player().bbox()
     if not count or not bbox.has_data:
         result.empty = True
@@ -284,6 +387,8 @@ def render_drawing_svg(dxf_bytes: bytes) -> PreviewResult:
     parts.extend(ET.tostring(g, encoding="unicode") for g in groups)
     parts.append("</g>")
     layer.inner_svg = "".join(parts)
+    if collected is not None:
+        result.texts = _text_index(collected, "DRAWING", backend.transformation_matrix)
     return result
 
 
@@ -412,10 +517,91 @@ function zoomFactor(e, sens) {
 """
 
 
-def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: bool = True) -> str:
+_SEARCH_CSS = """
+#side input[type=search]{width:100%;box-sizing:border-box;background:#111;color:#ddd;
+  border:1px solid #555;border-radius:4px;padding:4px 6px;font-size:13px;margin:2px 0 4px}
+[data-search-count]{color:#FFD400;margin-top:4px;min-height:1.2em}
+#search-hits rect{fill:none;stroke:#FFD400;stroke-width:2px;vector-effect:non-scaling-stroke;pointer-events:none}
+"""
+
+_SEARCH_JS = """
+(function(){
+// text-search:begin  文字の照合。テストがこの範囲を Node で実行する
+function normalizeText(s) {
+  s = String(s == null ? '' : s);
+  try { s = s.normalize('NFKC'); } catch (err) {}
+  return s.replace(/\\s+/g, ' ').trim();
+}
+// text と query は normalizeText() 済みであること。空の query は一致しない
+function matchText(text, query, caseSensitive, exact) {
+  if (!query) return false;
+  if (!caseSensitive) { text = text.toLowerCase(); query = query.toLowerCase(); }
+  return exact ? text === query : text.indexOf(query) >= 0;
+}
+// text-search:end
+  var svg=document.getElementById('cv'),hits=document.getElementById('search-hits');
+  var q=document.querySelector('[data-search-q]'),cs=document.querySelector('[data-search-case]'),
+      ex=document.querySelector('[data-search-exact]'),countEl=document.querySelector('[data-search-count]');
+  var items=[];
+  try{items=JSON.parse(document.getElementById('text-index').textContent||'[]');}catch(err){}
+  var vbw=Number((svg.getAttribute('viewBox')||'0 0 1000 1000').split(' ')[2])||1000;
+  var NS='http://www.w3.org/2000/svg';
+  function layerOn(name){var b=document.querySelector('input[data-layer="'+name+'"]');return !b||b.checked;}
+  function sync(){
+    Array.prototype.forEach.call(hits.childNodes,function(r){
+      r.style.display=layerOn(r.getAttribute('data-hit-layer'))?'':'none';});}
+  function clearHits(){while(hits.firstChild)hits.removeChild(hits.firstChild);}
+  function run(){
+    clearHits();
+    var qn=normalizeText(q.value);
+    if(!qn){countEl.textContent='';return;}
+    var n=0;
+    items.forEach(function(it){
+      if(!matchText(it.n,qn,cs.checked,ex.checked))return;
+      var b=it.b,pad=Math.max(b[3]*0.3,vbw/1500);
+      var r=document.createElementNS(NS,'rect');
+      r.setAttribute('x',b[0]-pad);r.setAttribute('y',b[1]-pad);
+      r.setAttribute('width',b[2]+2*pad);r.setAttribute('height',b[3]+2*pad);
+      r.setAttribute('data-hit-layer',it.l);
+      hits.appendChild(r);n++;});
+    countEl.textContent=n?n+' 件':'一致なし';
+    sync();}
+  function clearAll(){q.value='';clearHits();countEl.textContent='';}
+  document.querySelector('[data-search-run]').addEventListener('click',run);
+  document.querySelector('[data-search-clear]').addEventListener('click',clearAll);
+  q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();run();}});
+  [cs,ex].forEach(function(c){c.addEventListener('change',function(){if(q.value)run();});});
+  document.querySelectorAll('input[data-layer]').forEach(function(b){b.addEventListener('change',sync);});
+  document.querySelectorAll('button[data-preset]').forEach(function(b){b.addEventListener('click',sync);});
+})();
+"""
+
+
+def _search_panel_html() -> str:
+    """左パネル先頭の Search 欄（レイヤーのチェックボックスの目印 `data-layer` は使わない）。"""
+    return (
+        '<h4>Search</h4>'
+        '<input type="search" data-search-q placeholder="ラベルを検索" autocomplete="off">'
+        '<label><input type="checkbox" data-search-case><span>大文字小文字を区別</span></label>'
+        '<label><input type="checkbox" data-search-exact><span>完全一致</span></label>'
+        '<div><button data-search-run>検索</button><button data-search-clear>クリア</button></div>'
+        '<div data-search-count></div>'
+    )
+
+
+def _search_index_script(result: PreviewResult) -> str:
+    """検索の索引を JSON で埋め込む（`<` は \\u003c にして `</script>` を含む文字でも壊れない）。"""
+    payload = json.dumps(result.texts, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    return f'<script type="application/json" id="text-index">{payload}</script>'
+
+
+def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: bool = True,
+                      search_panel: bool = False) -> str:
     """自己完結した HTML（inline SVG + CSS + 素の JS）を生成する。外部参照は含まない。
 
     layer_panel=False のとき、左パネルは操作（全体表示・全画面・別ウィンドウ）と操作方法だけにする（他図面用）。
+    search_panel=True のとき、左パネルの先頭に Search 欄を出し、`result.texts`（`collect_texts=True` で作る索引）を
+    埋め込む。False（既定）の HTML は Search の有無で変わらない。
     """
     if result.empty:
         return (
@@ -448,6 +634,15 @@ def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: 
     else:
         panel_top = ""
         side_style = ' style="width:160px"'
+    search_extra = ""
+    hits_layer = ""
+    if search_panel:
+        panel_top = _search_panel_html() + panel_top
+        if not layer_panel:
+            side_style = ""  # Search 欄が入るので、既定の幅（230px）にする
+        hits_layer = '<g id="search-hits"></g>'
+        search_extra = (f"<style>{_SEARCH_CSS}</style>{_search_index_script(result)}"
+                        f"<script>{_SEARCH_JS}</script>")
 
     body = "".join(layer.inner_svg for layer in result.layers)
     font_note = "" if result.cjk_font else "日本語フォントが見つからないため、日本語の文字は表示されません。"
@@ -465,6 +660,6 @@ def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: 
 <div style="color:#e8a;margin-top:8px">{html.escape(font_note)}</div>
 </div>
 <div id="stage"><svg id="cv" xmlns="{SVG_NS}" viewBox="0 0 {w} {h}" preserveAspectRatio="xMidYMid meet">
-<rect x="0" y="0" width="{w}" height="{h}" fill="#000"/>{body}</svg>
+<rect x="0" y="0" width="{w}" height="{h}" fill="#000"/>{body}{hits_layer}</svg>
 <div id="note">線幅は拡大しても一定です</div></div>
-</div><script>{_VIEWER_JS}</script></body></html>"""
+</div><script>{_VIEWER_JS}</script>{search_extra}</body></html>"""
