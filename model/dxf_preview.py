@@ -538,35 +538,54 @@ function matchText(text, query, caseSensitive, exact) {
   if (!caseSensitive) { text = text.toLowerCase(); query = query.toLowerCase(); }
   return exact ? text === query : text.indexOf(query) >= 0;
 }
+// 枠の矩形 [x, y, w, h]（SVG 座標）。文字の外側に高さの 0.3 倍の余白を取る。全体表示では文字が数 px にしかならず
+// 枠が点に見えるため、片側の最小を現在の表示幅（viewBox の幅）の 1/120 にする（拡大すると文字に合わせた大きさに戻る）
+function hitBox(b, viewWidth) {
+  var minHalf = viewWidth / 120, pad = b[3] * 0.3;
+  var hw = Math.max(b[2] / 2 + pad, minHalf), hh = Math.max(b[3] / 2 + pad, minHalf);
+  var cx = b[0] + b[2] / 2, cy = b[1] + b[3] / 2;
+  return [cx - hw, cy - hh, 2 * hw, 2 * hh];
+}
 // text-search:end
   var svg=document.getElementById('cv'),hits=document.getElementById('search-hits');
   var q=document.querySelector('[data-search-q]'),cs=document.querySelector('[data-search-case]'),
       ex=document.querySelector('[data-search-exact]'),countEl=document.querySelector('[data-search-count]');
   var items=[];
   try{items=JSON.parse(document.getElementById('text-index').textContent||'[]');}catch(err){}
-  var vbw=Number((svg.getAttribute('viewBox')||'0 0 1000 1000').split(' ')[2])||1000;
+  function viewWidth(){return Number((svg.getAttribute('viewBox')||'0 0 1000 1000').split(' ')[2])||1000;}
+  var hitItems=[],placedWidth=0;
   var NS='http://www.w3.org/2000/svg';
   function layerOn(name){var b=document.querySelector('input[data-layer="'+name+'"]');return !b||b.checked;}
   function sync(){
     Array.prototype.forEach.call(hits.childNodes,function(r){
       r.style.display=layerOn(r.getAttribute('data-hit-layer'))?'':'none';});}
-  function clearHits(){while(hits.firstChild)hits.removeChild(hits.firstChild);}
+  function place(r,it){
+    var o=hitBox(it.b,placedWidth);
+    r.setAttribute('x',o[0]);r.setAttribute('y',o[1]);r.setAttribute('width',o[2]);r.setAttribute('height',o[3]);}
+  function clearHits(){hitItems=[];while(hits.firstChild)hits.removeChild(hits.firstChild);}
   function run(){
     clearHits();
+    placedWidth=viewWidth();
     var qn=normalizeText(q.value);
     if(!qn){countEl.textContent='';return;}
     var n=0;
     items.forEach(function(it){
       if(!matchText(it.n,qn,cs.checked,ex.checked))return;
-      var b=it.b,pad=Math.max(b[3]*0.3,vbw/1500);
       var r=document.createElementNS(NS,'rect');
-      r.setAttribute('x',b[0]-pad);r.setAttribute('y',b[1]-pad);
-      r.setAttribute('width',b[2]+2*pad);r.setAttribute('height',b[3]+2*pad);
+      place(r,it);
       r.setAttribute('data-hit-layer',it.l);
-      hits.appendChild(r);n++;});
+      hits.appendChild(r);hitItems.push(it);n++;});
     countEl.textContent=n?n+' 件':'一致なし';
     sync();}
   function clearAll(){q.value='';clearHits();countEl.textContent='';}
+  // 拡大縮小・移動（viewBox の変更）に合わせて枠の大きさを付け直す
+  try{
+    new MutationObserver(function(){
+      if(viewWidth()===placedWidth)return;  // 移動だけ（幅が同じ）のときは付け直さない
+      placedWidth=viewWidth();
+      Array.prototype.forEach.call(hits.childNodes,function(r,i){if(hitItems[i])place(r,hitItems[i]);});
+    }).observe(svg,{attributes:true,attributeFilter:['viewBox']});
+  }catch(err){}
   document.querySelector('[data-search-run]').addEventListener('click',run);
   document.querySelector('[data-search-clear]').addEventListener('click',clearAll);
   q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();run();}});
@@ -634,6 +653,8 @@ def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: 
     else:
         panel_top = ""
         side_style = ' style="width:160px"'
+    # search_extra（索引・Search の JS・CSS）は viewer の JS より前に置く。別ウィンドウは、viewer の JS が実行された
+    # 時点の `document.documentElement.outerHTML`（initialHtml）から作るため、後ろに置くと別ウィンドウに入らない
     search_extra = ""
     hits_layer = ""
     if search_panel:
@@ -662,4 +683,4 @@ def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: 
 <div id="stage"><svg id="cv" xmlns="{SVG_NS}" viewBox="0 0 {w} {h}" preserveAspectRatio="xMidYMid meet">
 <rect x="0" y="0" width="{w}" height="{h}" fill="#000"/>{body}{hits_layer}</svg>
 <div id="note">線幅は拡大しても一定です</div></div>
-</div><script>{_VIEWER_JS}</script>{search_extra}</body></html>"""
+</div>{search_extra}<script>{_VIEWER_JS}</script></body></html>"""
