@@ -178,8 +178,8 @@ class _TextCollectingFrontend(Frontend):
 
     def __init__(self, ctx, out, config, *, collected: list):
         super().__init__(ctx, out, config=config)
-        self._collected = collected  # [(文字列, (x0, y0, x1, y1))]（WCS）
-        self._current: Optional[list] = None  # 描画中の文字: [文字列, x0, y0, x1, y1]
+        self._collected = collected  # [(文字列, (x0, y0, x1, y1), [輪郭の path のリスト, ...])]（WCS）
+        self._current: Optional[list] = None  # 描画中の文字: [文字列, x0, y0, x1, y1, 輪郭の呼び出しごとの path リスト]
         backend = out
         original = backend.draw_filled_paths
 
@@ -193,6 +193,7 @@ class _TextCollectingFrontend(Frontend):
                     current[2] = min(current[2], box.extmin.y)
                     current[3] = max(current[3], box.extmax.x)
                     current[4] = max(current[4], box.extmax.y)
+                current[5].append([p.clone() for p in paths])  # 検索で文字を赤くするため、SVG の要素と突き合わせる
             original(paths, properties)
 
         backend.draw_filled_paths = tracked
@@ -211,13 +212,13 @@ class _TextCollectingFrontend(Frontend):
             draw()
             return
         text = self._text_of(entity)
-        self._current = [text, float("inf"), float("inf"), float("-inf"), float("-inf")]
+        self._current = [text, float("inf"), float("inf"), float("-inf"), float("-inf"), []]
         try:
             draw()
         finally:
             current, self._current = self._current, None
         if current[0].strip() and current[1] <= current[3]:
-            self._collected.append((current[0], tuple(current[1:])))
+            self._collected.append((current[0], tuple(current[1:5]), current[5]))
 
     def draw_text_entity(self, entity, properties) -> None:
         self._draw_tracked(entity, lambda: super(_TextCollectingFrontend, self).draw_text_entity(entity, properties))
@@ -229,13 +230,37 @@ class _TextCollectingFrontend(Frontend):
 def _text_index(collected: list, layer_name: str, matrix) -> List[dict]:
     """集めた文字を、SVG 座標の矩形つきの索引にする（`matrix` は backend.transformation_matrix）。"""
     index: List[dict] = []
-    for text, (x0, y0, x1, y1) in collected:
+    for text, (x0, y0, x1, y1), _glyphs in collected:
         p1, p2 = matrix.transform(Vec3(x0, y0, 0)), matrix.transform(Vec3(x1, y1, 0))
         sx0, sx1 = sorted((p1.x, p2.x))
         sy0, sy1 = sorted((p1.y, p2.y))
         index.append({"t": text, "n": normalize_search_text(text), "l": layer_name,
                       "b": [round(sx0), round(sy0), max(1, round(sx1 - sx0)), max(1, round(sy1 - sy0))]})
     return index
+
+
+def _tag_glyphs(groups: List[ET.Element], collected: list, matrix, base: int) -> None:
+    """文字を描いた SVG の `<path>` に `data-t="<索引の番号>"` を付ける（ブラウザが検索で文字を赤くするため）。
+
+    文字1つの輪郭は backend に渡した path と同じ文字列（`d`）の要素になる（要素は統合されない）ので、同じ変換と書式で
+    `d` を作って突き合わせる。見つからない文字は付けない（枠だけで示す）。同じ `d` の要素が複数あるときは先頭から順に割り当てる。
+    """
+    by_d: dict = {}
+    for g in groups:
+        for el in g.iter():
+            if el.tag.split("}")[-1] == "path":
+                by_d.setdefault(el.get("d"), []).append(el)
+    for offset, (_text, _box, calls) in enumerate(collected):
+        for paths in calls:
+            parts = []
+            for path in paths:
+                if len(path):
+                    moved = path.clone()
+                    moved.transform_inplace(matrix)
+                    parts.append(svg.SVGRenderBackend.make_path_str(moved, close=True))
+            elements = by_d.get(" ".join(parts))
+            if elements:
+                elements.pop(0).set("data-t", str(base + offset))
 
 
 def _draw_layer(doc, layer_name: str, collected: Optional[list] = None) -> svg.SVGBackend:
@@ -336,6 +361,8 @@ def render_layers_svg(dxf_bytes: bytes, collect_texts: bool = False) -> PreviewR
         vb = [int(float(v)) for v in root.get("viewBox", "0 0 0 0").split()]
         view_box = (vb[2], vb[3])
         styles, groups = _prefix_classes(root, f"L{index}")
+        if collect_texts:
+            _tag_glyphs(groups, collected_by_layer[name], backend.transformation_matrix, len(result.texts))
         parts = [ET.tostring(s, encoding="unicode") for s in styles]
         parts.append(f'<g class="layer" data-layer="{name}">')
         parts.extend(ET.tostring(g, encoding="unicode") for g in groups)
@@ -382,6 +409,8 @@ def render_drawing_svg(dxf_bytes: bytes, collect_texts: bool = False) -> Preview
     vb = [int(float(v)) for v in root.get("viewBox", "0 0 0 0").split()]
     result.view_box = (vb[2], vb[3])
     styles, groups = _prefix_classes(root, "D0")
+    if collected is not None:
+        _tag_glyphs(groups, collected, backend.transformation_matrix, 0)
     parts = [ET.tostring(st, encoding="unicode") for st in styles]
     parts.append('<g class="layer" data-layer="DRAWING">')
     parts.extend(ET.tostring(g, encoding="unicode") for g in groups)
@@ -522,6 +551,8 @@ _SEARCH_CSS = """
   border:1px solid #555;border-radius:4px;padding:4px 6px;font-size:13px;margin:2px 0 4px}
 [data-search-count]{color:#FFD400;margin-top:4px;min-height:1.2em}
 #search-hits rect{fill:none;stroke:#FFD400;stroke-width:2px;vector-effect:non-scaling-stroke;pointer-events:none}
+#search-glyphs path{pointer-events:none}
+#cv.dim g.layer{opacity:.3}
 """
 
 _SEARCH_JS = """
@@ -547,34 +578,60 @@ function hitBox(b, viewWidth) {
   return [cx - hw, cy - hh, 2 * hw, 2 * hh];
 }
 // text-search:end
-  var svg=document.getElementById('cv'),hits=document.getElementById('search-hits');
+  var svg=document.getElementById('cv'),hits=document.getElementById('search-hits'),
+      glyphsG=document.getElementById('search-glyphs');
   var q=document.querySelector('[data-search-q]'),cs=document.querySelector('[data-search-case]'),
       ex=document.querySelector('[data-search-exact]'),countEl=document.querySelector('[data-search-count]');
   var items=[];
   try{items=JSON.parse(document.getElementById('text-index').textContent||'[]');}catch(err){}
   function viewWidth(){return Number((svg.getAttribute('viewBox')||'0 0 1000 1000').split(' ')[2])||1000;}
-  var hitItems=[],placedWidth=0;
+  var hitItems=[],placedWidth=0,glyphMap=null;
+  var HIT_COLOR='#ff2a2a';
   var NS='http://www.w3.org/2000/svg';
   function layerOn(name){var b=document.querySelector('input[data-layer="'+name+'"]');return !b||b.checked;}
+  // 枠と赤い文字をレイヤーの ON/OFF に合わせる。表示中の一致が1件でもあるときだけ、図面を薄くする
   function sync(){
-    Array.prototype.forEach.call(hits.childNodes,function(r){
-      r.style.display=layerOn(r.getAttribute('data-hit-layer'))?'':'none';});}
+    var visible=0;
+    [hits,glyphsG].forEach(function(g){
+      Array.prototype.forEach.call(g.childNodes,function(r){
+        var on=layerOn(r.getAttribute('data-hit-layer'));
+        r.style.display=on?'':'none';
+        if(on&&g===hits)visible++;});});
+    svg.classList.toggle('dim',visible>0);}
+  // 文字を描いた path（data-t = 索引の番号）。最初の検索のときに集める
+  function glyphsOf(k){
+    if(glyphMap===null){
+      glyphMap={};
+      Array.prototype.forEach.call(svg.querySelectorAll('g.layer path[data-t]'),function(el){
+        var t=el.getAttribute('data-t');(glyphMap[t]=glyphMap[t]||[]).push(el);});}
+    return glyphMap[k]||[];}
   function place(r,it){
     var o=hitBox(it.b,placedWidth);
     r.setAttribute('x',o[0]);r.setAttribute('y',o[1]);r.setAttribute('width',o[2]);r.setAttribute('height',o[3]);}
-  function clearHits(){hitItems=[];while(hits.firstChild)hits.removeChild(hits.firstChild);}
+  function clearHits(){
+    hitItems=[];
+    while(hits.firstChild)hits.removeChild(hits.firstChild);
+    while(glyphsG.firstChild)glyphsG.removeChild(glyphsG.firstChild);
+    svg.classList.remove('dim');}
   function run(){
     clearHits();
     placedWidth=viewWidth();
     var qn=normalizeText(q.value);
     if(!qn){countEl.textContent='';return;}
     var n=0;
-    items.forEach(function(it){
+    items.forEach(function(it,k){
       if(!matchText(it.n,qn,cs.checked,ex.checked))return;
       var r=document.createElementNS(NS,'rect');
       place(r,it);
       r.setAttribute('data-hit-layer',it.l);
-      hits.appendChild(r);hitItems.push(it);n++;});
+      hits.appendChild(r);hitItems.push(it);n++;
+      // 一致した文字は、元の文字の path の複製を赤で重ねる（それ以外は薄くして目立たせる）
+      glyphsOf(k).forEach(function(el){
+        var c=el.cloneNode(false);
+        c.removeAttribute('data-t');
+        c.style.fill=HIT_COLOR;c.style.fillOpacity='1';
+        c.setAttribute('data-hit-layer',it.l);
+        glyphsG.appendChild(c);});});
     countEl.textContent=n?n+' 件':'一致なし';
     sync();}
   function clearAll(){q.value='';clearHits();countEl.textContent='';}
@@ -661,7 +718,7 @@ def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: 
         panel_top = _search_panel_html() + panel_top
         if not layer_panel:
             side_style = ""  # Search 欄が入るので、既定の幅（230px）にする
-        hits_layer = '<g id="search-hits"></g>'
+        hits_layer = '<g id="search-glyphs"></g><g id="search-hits"></g>'
         search_extra = (f"<style>{_SEARCH_CSS}</style>{_search_index_script(result)}"
                         f"<script>{_SEARCH_JS}</script>")
 
