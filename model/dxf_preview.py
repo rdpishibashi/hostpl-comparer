@@ -104,7 +104,7 @@ class PreviewResult:
     cjk_font: Optional[str] = None
     empty: bool = False
     # collect_texts=True のときだけ入る検索用の索引: {"t": 表示文字列, "n": 照合用に正規化した文字列,
-    # "l": レイヤー名, "b": [x, y, w, h]（SVG 座標）}
+    # "l": レイヤー名, "b": [x, y, w, h]（SVG 座標）, 省略可: "g"（n の各文字の輪郭の番号）・"w"（文字ごとの対応なし）}
     texts: List[dict] = field(default_factory=list)
 
 
@@ -227,15 +227,61 @@ class _TextCollectingFrontend(Frontend):
         self._draw_tracked(entity, lambda: super(_TextCollectingFrontend, self).draw_mtext_entity(entity, properties))
 
 
+def _glyph_map(raw: str, normalized: str, glyph_count: int):
+    """照合用の文字列 `normalized` の各文字が、描かれた文字（輪郭 glyph）の何番目かを返す（検索した文字だけを赤くするため）。
+
+    輪郭は空白以外の文字ごとに1つ、読む順に渡される。戻り値:
+    - None: 空白以外の文字が順に 0, 1, 2... に対応する（通常。索引に対応表を入れない）
+    - list: 正規化で文字数が変わる文字（㈱ → (株) など）があるときの対応表（空白は -1）
+    - False: 対応を決められない（輪郭の数が文字数と合わない・サロゲートペア・正規化の結果が合わない）。ラベル全体で示す
+    """
+    visible = [c for c in raw if not c.isspace()]
+    if len(visible) != glyph_count or any(ord(c) > 0xFFFF for c in normalized):
+        return False
+    chars: List[str] = []
+    mapping: List[int] = []
+    glyph = -1
+    for c in raw:
+        if c.isspace():
+            pieces = [(" ", -1)]
+        else:
+            glyph += 1
+            pieces = [(ch, -1 if ch.isspace() else glyph) for ch in unicodedata.normalize("NFKC", c)]
+        for ch, g in pieces:
+            if ch.isspace():
+                if chars and chars[-1] != " ":
+                    chars.append(" ")
+                    mapping.append(-1)
+            else:
+                chars.append(ch)
+                mapping.append(g)
+    while chars and chars[-1] == " ":
+        chars.pop()
+        mapping.pop()
+    if "".join(chars) != normalized:
+        return False
+    mapped = [g for g in mapping if g >= 0]
+    if mapped == list(range(glyph_count)):
+        return None
+    return mapping
+
+
 def _text_index(collected: list, layer_name: str, matrix) -> List[dict]:
     """集めた文字を、SVG 座標の矩形つきの索引にする（`matrix` は backend.transformation_matrix）。"""
     index: List[dict] = []
-    for text, (x0, y0, x1, y1), _glyphs in collected:
+    for text, (x0, y0, x1, y1), calls in collected:
         p1, p2 = matrix.transform(Vec3(x0, y0, 0)), matrix.transform(Vec3(x1, y1, 0))
         sx0, sx1 = sorted((p1.x, p2.x))
         sy0, sy1 = sorted((p1.y, p2.y))
-        index.append({"t": text, "n": normalize_search_text(text), "l": layer_name,
-                      "b": [round(sx0), round(sy0), max(1, round(sx1 - sx0)), max(1, round(sy1 - sy0))]})
+        normalized = normalize_search_text(text)
+        entry = {"t": text, "n": normalized, "l": layer_name,
+                 "b": [round(sx0), round(sy0), max(1, round(sx1 - sx0)), max(1, round(sy1 - sy0))]}
+        mapping = _glyph_map(text, normalized, sum(1 for paths in calls for path in paths if len(path)))
+        if mapping is False:
+            entry["w"] = 1  # 文字ごとの対応が取れない: 検索ではラベル全体を示す
+        elif mapping is not None:
+            entry["g"] = mapping
+        index.append(entry)
     return index
 
 
@@ -549,8 +595,7 @@ function zoomFactor(e, sens) {
 _SEARCH_CSS = """
 #side input[type=search]{width:100%;box-sizing:border-box;background:#111;color:#ddd;
   border:1px solid #555;border-radius:4px;padding:4px 6px;font-size:13px;margin:2px 0 4px}
-[data-search-count]{color:#FFD400;margin-top:4px;min-height:1.2em}
-#search-hits rect{fill:none;stroke:#FFD400;stroke-width:2px;vector-effect:non-scaling-stroke;pointer-events:none}
+[data-search-count]{color:#ff6a6a;margin-top:4px;min-height:1.2em}
 #search-glyphs path{pointer-events:none}
 #cv.dim g.layer{opacity:.3}
 """
@@ -563,86 +608,111 @@ function normalizeText(s) {
   try { s = s.normalize('NFKC'); } catch (err) {}
   return s.replace(/\\s+/g, ' ').trim();
 }
-// text と query は normalizeText() 済みであること。空の query は一致しない
-function matchText(text, query, caseSensitive, exact) {
-  if (!query) return false;
-  if (!caseSensitive) { text = text.toLowerCase(); query = query.toLowerCase(); }
-  return exact ? text === query : text.indexOf(query) >= 0;
+// 一致した範囲 [[開始, 終了), ...]（text と query は normalizeText() 済み）。空の query は一致なし（[]）。
+// 部分一致は重なる出現も含めて全て。大文字小文字の変換で文字数が変わる文字があるときは、位置を決められないので null
+// （呼び出し側は文字全体を一致として扱う）
+function matchRanges(text, query, caseSensitive, exact) {
+  if (!query) return [];
+  var t = text, q = query;
+  if (!caseSensitive) {
+    t = text.toLowerCase(); q = query.toLowerCase();
+    if (t.length !== text.length) return exact ? (t === q ? null : []) : (t.indexOf(q) >= 0 ? null : []);
+  }
+  if (exact) return t === q ? [[0, t.length]] : [];
+  var out = [], i = t.indexOf(q);
+  while (i >= 0) { out.push([i, i + q.length]); i = t.indexOf(q, i + 1); }
+  return out;
 }
-// 枠の矩形 [x, y, w, h]（SVG 座標）。文字の外側に高さの 0.3 倍の余白を取る。全体表示では文字が数 px にしかならず
-// 枠が点に見えるため、片側の最小を現在の表示幅（viewBox の幅）の 1/120 にする（拡大すると文字に合わせた大きさに戻る）
-function hitBox(b, viewWidth) {
-  var minHalf = viewWidth / 120, pad = b[3] * 0.3;
-  var hw = Math.max(b[2] / 2 + pad, minHalf), hh = Math.max(b[3] / 2 + pad, minHalf);
-  var cx = b[0] + b[2] / 2, cy = b[1] + b[3] / 2;
-  return [cx - hw, cy - hh, 2 * hw, 2 * hh];
+function matchText(text, query, caseSensitive, exact) {
+  var r = matchRanges(text, query, caseSensitive, exact);
+  return r === null || r.length > 0;
+}
+// n の各文字に対応する文字の輪郭（glyph）の番号。空白は -1。g（索引の対応表）が無ければ、空白以外を順に 0, 1, 2...
+function glyphIndexes(n, g) {
+  if (g) return g;
+  var out = [], k = 0;
+  for (var i = 0; i < n.length; i++) out.push(n.charAt(i) === ' ' ? -1 : k++);
+  return out;
+}
+// 範囲に含まれる glyph の番号 {番号: true}
+function selectedGlyphs(idx, ranges) {
+  var sel = {};
+  ranges.forEach(function (r) { for (var i = r[0]; i < r[1]; i++) if (idx[i] >= 0) sel[idx[i]] = true; });
+  return sel;
+}
+function glyphTotal(idx) {
+  var m = -1;
+  for (var i = 0; i < idx.length; i++) if (idx[i] > m) m = idx[i];
+  return m + 1;
+}
+// 描画された path の d を glyph ごとに分ける（glyph の先頭だけが絶対座標の M。中の別の輪郭は相対の m）
+function splitGlyphs(d) {
+  return String(d == null ? '' : d).split(/(?=M)/).filter(function (x) { return x.length > 0; });
 }
 // text-search:end
-  var svg=document.getElementById('cv'),hits=document.getElementById('search-hits'),
-      glyphsG=document.getElementById('search-glyphs');
+  var svg=document.getElementById('cv'),glyphsG=document.getElementById('search-glyphs');
   var q=document.querySelector('[data-search-q]'),cs=document.querySelector('[data-search-case]'),
       ex=document.querySelector('[data-search-exact]'),countEl=document.querySelector('[data-search-count]');
   var items=[];
   try{items=JSON.parse(document.getElementById('text-index').textContent||'[]');}catch(err){}
-  function viewWidth(){return Number((svg.getAttribute('viewBox')||'0 0 1000 1000').split(' ')[2])||1000;}
-  var hitItems=[],placedWidth=0,glyphMap=null;
+  var glyphMap=null;
   var HIT_COLOR='#ff2a2a';
-  var NS='http://www.w3.org/2000/svg';
   function layerOn(name){var b=document.querySelector('input[data-layer="'+name+'"]');return !b||b.checked;}
-  // 枠と赤い文字をレイヤーの ON/OFF に合わせる。表示中の一致が1件でもあるときだけ、図面を薄くする
+  // 赤い文字をレイヤーの ON/OFF に合わせる。表示中の一致が1つでもあるときだけ、図面を薄くする
   function sync(){
     var visible=0;
-    [hits,glyphsG].forEach(function(g){
-      Array.prototype.forEach.call(g.childNodes,function(r){
-        var on=layerOn(r.getAttribute('data-hit-layer'));
-        r.style.display=on?'':'none';
-        if(on&&g===hits)visible++;});});
+    Array.prototype.forEach.call(glyphsG.childNodes,function(r){
+      var on=layerOn(r.getAttribute('data-hit-layer'));
+      r.style.display=on?'':'none';
+      if(on)visible++;});
     svg.classList.toggle('dim',visible>0);}
   // 文字を描いた path（data-t = 索引の番号）。最初の検索のときに集める
-  function glyphsOf(k){
+  function pathsOf(k){
     if(glyphMap===null){
       glyphMap={};
       Array.prototype.forEach.call(svg.querySelectorAll('g.layer path[data-t]'),function(el){
         var t=el.getAttribute('data-t');(glyphMap[t]=glyphMap[t]||[]).push(el);});}
     return glyphMap[k]||[];}
-  function place(r,it){
-    var o=hitBox(it.b,placedWidth);
-    r.setAttribute('x',o[0]);r.setAttribute('y',o[1]);r.setAttribute('width',o[2]);r.setAttribute('height',o[3]);}
   function clearHits(){
-    hitItems=[];
-    while(hits.firstChild)hits.removeChild(hits.firstChild);
     while(glyphsG.firstChild)glyphsG.removeChild(glyphsG.firstChild);
     svg.classList.remove('dim');}
+  // 一致した文字の輪郭を、元の path の複製として赤で重ねる。範囲（ranges）があれば、その文字だけにする。
+  // 範囲が決められない（null）・対応が合わないときは、ラベル全体にする
+  function addHit(it,k,ranges){
+    var els=pathsOf(k),sel=null,perEl=null;
+    if(ranges!==null&&!it.w){
+      var idx=glyphIndexes(it.n,it.g),total=0;
+      perEl=els.map(function(el){var p=splitGlyphs(el.getAttribute('d'));total+=p.length;return p;});
+      if(total===glyphTotal(idx))sel=selectedGlyphs(idx,ranges);}
+    var offset=0;
+    els.forEach(function(el,j){
+      var d=null;
+      if(sel){
+        var chosen=[];
+        perEl[j].forEach(function(part,i){if(sel[offset+i])chosen.push(part);});
+        offset+=perEl[j].length;
+        if(!chosen.length)return;
+        d=chosen.join(' ');}
+      var c=el.cloneNode(false);
+      c.removeAttribute('data-t');
+      if(d!==null)c.setAttribute('d',d);
+      c.style.fill=HIT_COLOR;c.style.fillOpacity='1';
+      // 全体表示で小さい文字も見えるよう、画面上で一定の細い縁を付ける
+      c.style.stroke=HIT_COLOR;c.style.strokeWidth='1px';c.style.vectorEffect='non-scaling-stroke';
+      c.setAttribute('data-hit-layer',it.l);
+      glyphsG.appendChild(c);});}
   function run(){
     clearHits();
-    placedWidth=viewWidth();
     var qn=normalizeText(q.value);
     if(!qn){countEl.textContent='';return;}
     var n=0;
     items.forEach(function(it,k){
-      if(!matchText(it.n,qn,cs.checked,ex.checked))return;
-      var r=document.createElementNS(NS,'rect');
-      place(r,it);
-      r.setAttribute('data-hit-layer',it.l);
-      hits.appendChild(r);hitItems.push(it);n++;
-      // 一致した文字は、元の文字の path の複製を赤で重ねる（それ以外は薄くして目立たせる）
-      glyphsOf(k).forEach(function(el){
-        var c=el.cloneNode(false);
-        c.removeAttribute('data-t');
-        c.style.fill=HIT_COLOR;c.style.fillOpacity='1';
-        c.setAttribute('data-hit-layer',it.l);
-        glyphsG.appendChild(c);});});
+      var ranges=matchRanges(it.n,qn,cs.checked,ex.checked);
+      if(ranges!==null&&!ranges.length)return;
+      n++;addHit(it,k,ranges);});
     countEl.textContent=n?n+' 件':'一致なし';
     sync();}
   function clearAll(){q.value='';clearHits();countEl.textContent='';}
-  // 拡大縮小・移動（viewBox の変更）に合わせて枠の大きさを付け直す
-  try{
-    new MutationObserver(function(){
-      if(viewWidth()===placedWidth)return;  // 移動だけ（幅が同じ）のときは付け直さない
-      placedWidth=viewWidth();
-      Array.prototype.forEach.call(hits.childNodes,function(r,i){if(hitItems[i])place(r,hitItems[i]);});
-    }).observe(svg,{attributes:true,attributeFilter:['viewBox']});
-  }catch(err){}
   document.querySelector('[data-search-run]').addEventListener('click',run);
   document.querySelector('[data-search-clear]').addEventListener('click',clearAll);
   q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();run();}});
@@ -718,7 +788,7 @@ def build_viewer_html(result: PreviewResult, height_px: int = 720, layer_panel: 
         panel_top = _search_panel_html() + panel_top
         if not layer_panel:
             side_style = ""  # Search 欄が入るので、既定の幅（230px）にする
-        hits_layer = '<g id="search-glyphs"></g><g id="search-hits"></g>'
+        hits_layer = ('<g id="search-glyphs" fill-rule="evenodd" stroke-linecap="round" stroke-linejoin="round"></g>')
         search_extra = (f"<style>{_SEARCH_CSS}</style>{_search_index_script(result)}"
                         f"<script>{_SEARCH_JS}</script>")
 
