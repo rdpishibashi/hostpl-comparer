@@ -20,7 +20,7 @@
 - 文字の Search（任意。既定 OFF）: `render_*_svg(collect_texts=True)` が、描画される TEXT・MTEXT・ATTRIB を
   描画と同じ経路（`Frontend` のサブクラス）で集め、SVG 座標の矩形つきで `PreviewResult.texts` に入れる。
   `build_viewer_html(search_panel=True)` が左パネルに検索欄を出し、索引を JSON で埋め込んで、ブラウザの JS が
-  照合と枠（黄色）の描画をする（再描画しない。拡大位置を保つ）。`search_panel=False` の HTML は Search の有無で変わらない
+  照合と、一致した文字の赤い表示をする（再描画しない。拡大位置を保つ）。`search_panel=False` の HTML は Search の有無で変わらない
 """
 
 import html
@@ -289,7 +289,7 @@ def _tag_glyphs(groups: List[ET.Element], collected: list, matrix, base: int) ->
     """文字を描いた SVG の `<path>` に `data-t="<索引の番号>"` を付ける（ブラウザが検索で文字を赤くするため）。
 
     文字1つの輪郭は backend に渡した path と同じ文字列（`d`）の要素になる（要素は統合されない）ので、同じ変換と書式で
-    `d` を作って突き合わせる。見つからない文字は付けない（枠だけで示す）。同じ `d` の要素が複数あるときは先頭から順に割り当てる。
+    `d` を作って突き合わせる。見つからない文字は付けない（検索しても赤くならない）。同じ `d` の要素が複数あるときは先頭から順に割り当てる。
     """
     by_d: dict = {}
     for g in groups:
@@ -597,7 +597,7 @@ _SEARCH_CSS = """
   border:1px solid #555;border-radius:4px;padding:4px 6px;font-size:13px;margin:2px 0 4px}
 [data-search-count]{color:#ff6a6a;margin-top:4px;min-height:1.2em}
 #search-glyphs path{pointer-events:none}
-#cv.dim g.layer{opacity:.5}
+#cv.dim g.layer{opacity:.7}
 """
 
 _SEARCH_JS = """
