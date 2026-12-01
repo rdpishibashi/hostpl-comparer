@@ -7,6 +7,8 @@ font = "sans serif"
 
 [server]
 maxUploadSize = 200
+# Streamlit Cloud は共用サーバーで inotify の上限に達することがあるため、監視は polling にする
+fileWatcherType = "poll"
 
 [browser]
 gatherUsageStats = false
