@@ -597,7 +597,7 @@ _SEARCH_CSS = """
   border:1px solid #555;border-radius:4px;padding:4px 6px;font-size:13px;margin:2px 0 4px}
 [data-search-count]{color:#ff6a6a;margin-top:4px;min-height:1.2em}
 #search-glyphs path{pointer-events:none}
-#cv.dim g.layer{opacity:.3}
+#cv.dim g.layer{opacity:.5}
 """
 
 _SEARCH_JS = """
