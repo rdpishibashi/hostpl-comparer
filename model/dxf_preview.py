@@ -1,16 +1,17 @@
 """
 差分DXFのブラウザ内プレビュー（モデル層。streamlit 非依存）
 
-差分DXF（compare_dxf.py の出力）の5つのカテゴリ別レイヤーを ezdxf で SVG に変換し、
+差分DXF（compare_dxf.py の出力）の5つのレイヤーを ezdxf で SVG に変換し、
 自己完結した HTML（inline SVG + 素の JS による pan/zoom・レイヤー ON/OFF）として返す。
 
 設計上の要点:
-- OLD_ALL/NEW_ALL は他レイヤーの物理複製なので描画しない（サイズ倍増を避ける）。
-  「NEW 全体」「OLD 全体」はブラウザ側のプリセットで表現する
+- 差分DXFの各図形は1つのレイヤーにだけ入る。「NEW 全体」「OLD 全体」は
+  レイヤーの組み合わせとして、ブラウザ側のプリセットで表現する
 - 各レイヤーを共通の render_box で個別に SVG 化し、座標系を揃えて重ねる
 - SVG のクラス名（.C1 等）はレイヤー間で衝突するため、レイヤー固有の接頭辞を付ける
-- 差分DXFは5カテゴリ層が既定で OFF のため、レイヤー表示は RenderContext の
-  レイヤープロパティ上書きで制御する
+- 差分DXFは一部のレイヤーが既定で OFF（UNCHANGED_OFFSET_OLD）のため、レイヤー表示は
+  RenderContext のレイヤープロパティ上書きで制御する（図形は BYLAYER なので、OFF のレイヤーも
+  レイヤーの色で描ける）
 - 外部 JS・CDN には依存しない（社内ネットワークで遮断される可能性があるため）
 - 他図面の表示（`render_drawing_svg()`）は、アップロードされた DXF を元の色のまま1枚の SVG にする
   （レイヤー上書きなし＝DXF 上で非表示の画層は描かない）。左パネルを操作だけにした viewer は
@@ -45,18 +46,18 @@ ET.register_namespace("", SVG_NS)
 
 # プレビュー対象のカテゴリ別レイヤー: (レイヤー名, 表示名, 既定色(ACI))
 PREVIEW_LAYERS: List[Tuple[str, str, int]] = [] if diff_config is None else [
-    ("NEW_ADDED", "追加（NEWのみ）", diff_config.DEFAULT_ADDED_COLOR),
-    ("OLD_DELETED", "削除（OLDのみ）", diff_config.DEFAULT_DELETED_COLOR),
+    ("ADDED", "追加（NEWのみ）", diff_config.DEFAULT_ADDED_COLOR),
+    ("DELETED", "削除（OLDのみ）", diff_config.DEFAULT_DELETED_COLOR),
     ("UNCHANGED", "変更なし", diff_config.DEFAULT_UNCHANGED_COLOR),
-    ("NEW_UNCHANGED_OFFSET", "オフセット一致（NEW座標）", diff_config.DEFAULT_UNCHANGED_OFFSET_NEW_COLOR),
-    ("OLD_UNCHANGED_OFFSET", "オフセット一致（OLD座標）", diff_config.DEFAULT_UNCHANGED_OFFSET_OLD_COLOR),
+    ("UNCHANGED_OFFSET_NEW", "オフセット一致（NEW座標）", diff_config.DEFAULT_UNCHANGED_OFFSET_NEW_COLOR),
+    ("UNCHANGED_OFFSET_OLD", "オフセット一致（OLD座標）", diff_config.DEFAULT_UNCHANGED_OFFSET_OLD_COLOR),
 ]
 
 # ブラウザ側プリセット: 表示名 -> 対象レイヤー（None は「すべて」）
 PRESETS: List[Tuple[str, Optional[List[str]]]] = [
-    ("NEW 全体", ["NEW_ADDED", "UNCHANGED", "NEW_UNCHANGED_OFFSET"]),
-    ("OLD 全体", ["OLD_DELETED", "UNCHANGED", "OLD_UNCHANGED_OFFSET"]),
-    ("差分のみ", ["NEW_ADDED", "OLD_DELETED"]),
+    ("NEW 全体", ["ADDED", "UNCHANGED", "UNCHANGED_OFFSET_NEW"]),
+    ("OLD 全体", ["DELETED", "UNCHANGED", "UNCHANGED_OFFSET_OLD"]),
+    ("差分のみ", ["ADDED", "DELETED"]),
     ("すべて", None),
 ]
 
