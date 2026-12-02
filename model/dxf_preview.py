@@ -14,7 +14,8 @@
   レイヤーの色で描ける）
 - 外部 JS・CDN には依存しない（社内ネットワークで遮断される可能性があるため）
 - 他図面の表示（`render_drawing_svg()`）は、アップロードされた DXF を元の色のまま1枚の SVG にする
-  （レイヤー上書きなし＝DXF 上で非表示の画層は描かない）。左パネルを操作だけにした viewer は
+  （レイヤー上書きなし＝DXF 上で非表示の画層は描かない）。既定はモデル空間で、`layout_name` にペーパースペースの
+  レイアウト名を渡すとそのレイアウトを描く（ICADSX の図面は図面枠・図面情報をそこに持つ）。左パネルを操作だけにした viewer は
   `build_viewer_html(layer_panel=False)`
 - `config.diff_config` が無いプロジェクトでは `render_drawing_svg()` と `layer_panel=False` の viewer だけを使える
 - 文字の Search（任意。既定 OFF）: `render_*_svg(collect_texts=True)` が、描画される TEXT・MTEXT・ATTRIB を
@@ -33,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import ezdxf
+from ezdxf import bbox as ezdxf_bbox
 from ezdxf import colors as ezdxf_colors
 from ezdxf import path as ezdxf_path
 from ezdxf import recover
@@ -176,8 +178,8 @@ class _TextCollectingFrontend(Frontend):
     埋め込み MTEXT を持つ ATTRIB は `draw_text_entity` から `draw_mtext_entity` が呼ばれるため、二重に集めない。
     """
 
-    def __init__(self, ctx, out, config, *, collected: list):
-        super().__init__(ctx, out, config=config)
+    def __init__(self, ctx, out, config, *, collected: list, bbox_cache=None):
+        super().__init__(ctx, out, config=config, bbox_cache=bbox_cache)
         self._collected = collected  # [(文字列, (x0, y0, x1, y1), [輪郭の path のリスト, ...])]（WCS）
         self._current: Optional[list] = None  # 描画中の文字: [文字列, x0, y0, x1, y1, 輪郭の呼び出しごとの path リスト]
         backend = out
@@ -421,20 +423,26 @@ def render_layers_svg(dxf_bytes: bytes, collect_texts: bool = False) -> PreviewR
     return result
 
 
-def render_drawing_svg(dxf_bytes: bytes, collect_texts: bool = False) -> PreviewResult:
+def render_drawing_svg(dxf_bytes: bytes, collect_texts: bool = False,
+                        layout_name: Optional[str] = None) -> PreviewResult:
     """任意の DXF を、元の色のまま1枚の SVG にする（「他図面の表示」用）。
 
     差分DXFと違いレイヤーの上書きはしないので、DXF 上で非表示（off/frozen）の画層は描かれない。
     結果は `layers` に1件（name="DRAWING"）だけ持つ。元の dxf_bytes は変更しない。
     collect_texts=True のとき、描かれる文字を `PreviewResult.texts`（レイヤー名は "DRAWING"）に入れる。
+    layout_name=None（既定）はモデル空間を描く。ペーパースペースのレイアウト名を渡すと、そのレイアウト（図面枠・図面情報と、
+    VIEWPORT 越しのモデル空間）を描く。名前のレイアウトが無ければ例外になるので、呼び出し側が存在を確かめる。
     """
     doc = _read_doc(dxf_bytes)
     cjk_font = find_cjk_font()
     if cjk_font:
         _apply_cjk_font(doc, cjk_font)
 
-    msp = doc.modelspace()
+    msp = doc.modelspace() if layout_name is None else doc.layouts.get(layout_name)
     count = len(msp)
+    # ペーパースペースは VIEWPORT ごとにモデル空間を描き直すので、ビューポートから見えない図形を省くキャッシュを渡す
+    # （34 VIEWPORT・40MB の図面で 72 秒 → 5 秒）。モデル空間の出力は変えないよう、渡さない
+    bbox_cache = None if layout_name is None else ezdxf_bbox.Cache()
     result = PreviewResult(cjk_font=cjk_font)
     layer = LayerSvg("DRAWING", "図面", "#ffffff", count, "")
     result.layers.append(layer)
@@ -443,9 +451,10 @@ def render_drawing_svg(dxf_bytes: bytes, collect_texts: bool = False) -> Preview
     cfg = drawing_config.Configuration(background_policy=drawing_config.BackgroundPolicy.BLACK)
     collected: Optional[list] = [] if collect_texts else None
     if collected is None:
-        Frontend(RenderContext(doc), backend, config=cfg).draw_layout(msp)
+        Frontend(RenderContext(doc), backend, config=cfg, bbox_cache=bbox_cache).draw_layout(msp)
     else:
-        _TextCollectingFrontend(RenderContext(doc), backend, cfg, collected=collected).draw_layout(msp)
+        _TextCollectingFrontend(RenderContext(doc), backend, cfg, collected=collected,
+                                bbox_cache=bbox_cache).draw_layout(msp)
     bbox = backend.player().bbox()
     if not count or not bbox.has_data:
         result.empty = True
