@@ -34,3 +34,16 @@ def test_render_layers_svg_is_unavailable_without_diff_config():
         pytest.skip("diff_config があるプロジェクトでは対象外")
     with pytest.raises(RuntimeError):
         dxf_preview.render_layers_svg(_dxf_bytes())
+
+
+def test_drawing_viewer_asks_for_auto_layout_so_icadsx_title_block_is_drawn(monkeypatch):
+    """守るもの: 図面 viewer（app.render_drawing_html）が render_drawing_svg に AUTO_LAYOUT を渡す。
+    ICADSX で作られた図面は図面枠・図面情報をペーパースペース「ICADSX Layout」に持つので、モデル空間だけでは図面枠が出ない
+    （規則と描画は共有の dxf_preview.py のテストが守る。DXF-diff-manager の tests/unit/test_dxf_preview.py）。"""
+    import app
+
+    calls = []
+    original = app.render_drawing_svg
+    monkeypatch.setattr(app, "render_drawing_svg", lambda data, **kw: calls.append(kw) or original(data, **kw))
+    html_text, _has_font, _is_empty = app.render_drawing_html(_dxf_bytes() + b"\n")  # キャッシュに当たらないバイト列
+    assert calls == [{"layout_name": dxf_preview.AUTO_LAYOUT}] and "全体表示" in html_text

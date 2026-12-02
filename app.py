@@ -23,7 +23,7 @@ from model.compare_symbols import (
     pair_by_drawing_number,
     row_style,
 )
-from model.dxf_preview import build_viewer_html, render_drawing_svg
+from model.dxf_preview import AUTO_LAYOUT, build_viewer_html, render_drawing_svg
 from model.dxf_symbol_extractor import build_dxf_symbol_map, extract_symbols_from_dxf_file
 from model.extract_symbols import REQUIRED_COLUMNS, extract_all_assemblies, extract_assembly_parts
 
@@ -43,7 +43,7 @@ def render_drawing_html(dxf_data: bytes):
     左パネルは操作（全体表示・全画面）のみ。DXF-diff-manager の「他図面の表示」と同じ viewer。
     戻り値: (html, 日本語フォントがあるか, 描画対象が空か)
     """
-    result = render_drawing_svg(dxf_data)
+    result = render_drawing_svg(dxf_data, layout_name=AUTO_LAYOUT)  # ICADSX の図面は図面枠・図面情報のあるペーパースペースを描く
     return (build_viewer_html(result, height_px=DRAWING_PREVIEW_HEIGHT_PX, layer_panel=False),
             result.cjk_font is not None, result.empty)
 
