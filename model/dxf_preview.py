@@ -59,8 +59,8 @@ PREVIEW_LAYERS: List[Tuple[str, str, int]] = [] if diff_config is None else [
     ("ADDED", "追加（NEWのみ）", diff_config.DEFAULT_ADDED_COLOR),
     ("DELETED", "削除（OLDのみ）", diff_config.DEFAULT_DELETED_COLOR),
     ("UNCHANGED", "変更なし", diff_config.DEFAULT_UNCHANGED_COLOR),
-    ("UNCHANGED_OFFSET_NEW", "オフセット一致（NEW座標）", diff_config.DEFAULT_UNCHANGED_OFFSET_NEW_COLOR),
-    ("UNCHANGED_OFFSET_OLD", "オフセット一致（OLD座標）", diff_config.DEFAULT_UNCHANGED_OFFSET_OLD_COLOR),
+    ("UNCHANGED_OFFSET_NEW", "オフセットNEW補正", diff_config.DEFAULT_UNCHANGED_OFFSET_NEW_COLOR),
+    ("UNCHANGED_OFFSET_OLD", "オフセットOLD補正", diff_config.DEFAULT_UNCHANGED_OFFSET_OLD_COLOR),
 ]
 
 # ブラウザ側プリセット: 表示名 -> 対象レイヤー（None は「すべて」）
